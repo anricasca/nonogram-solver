@@ -35,7 +35,11 @@ local testing.
    the grid re-propagated; then the search branches on the single most
    certain remaining cell, favored value first, the other value on
    backtrack. The search is iterative (explicit stack) and complete over
-   the branch cells.
+   the branch cells. Each puzzle is tried in two complementary modes:
+   dynamic belief propagation (messages re-run per node, tracking the
+   partial assignment) first, and static root-only messages as a retry
+   (a different, much cheaper search order) for puzzles the first mode
+   cannot finish.
 
 The solver is deterministic: fixed iteration order everywhere, no
 randomness, no clock, no environment-dependent input. All budgets are

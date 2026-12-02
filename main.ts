@@ -21,7 +21,11 @@
 //      certain remaining cell, favored value first, the other value on
 //      backtrack. The batch is applied only below the root, and the search
 //      is complete over the branch cells, so a wrong batch is recovered by
-//      backtracking. The search is iterative (explicit stack).
+//      backtracking. The search is iterative (explicit stack). Each puzzle
+//      is tried in two complementary modes: dynamic belief propagation
+//      (messages re-run per node, tracking the partial assignment) first,
+//      and static root-only messages as a retry (a different, much cheaper
+//      search order) for puzzles the first mode cannot finish.
 //   4. Determinism. Fixed iteration order everywhere, no randomness, no
 //      clock, no environment-dependent input. All budgets are counted work
 //      (nodes, sweeps, decimation steps — never wall time), so two runs on
@@ -38,14 +42,16 @@ const EMPTY = 1;
 const FILLED = 2;
 
 // Belief propagation settings.
-const BP_ROOT_SWEEPS = 25; // sweeps at the root only; deeper nodes reuse them
+const BP_SWEEPS = 1; // sweeps per search node in dynamic mode (warm-started)
+const BP_ROOT_SWEEPS = 25; // sweeps at the root in static mode
 const BP_DAMP = 0.5; // message damping: 0.5 old + 0.5 new
 const BP_CLAMP = 30; // log-odds messages are clamped to +/- this
+// Node budgets for the two search modes (work-counted, deterministic).
+const DYNAMIC_NODE_CAP = 500; // dynamic BP first: solves most puzzles fast
+const STATIC_NODE_CAP = 1200; // static root BP retry: fast per node
 // Agreement decimation settings.
 const DECIMATE_MIN_LOGODDS = 12; // fix only cells this certain (and agreeing)
 const DECIMATE_BATCH = 8; // at most this many cells fixed per node
-// Deterministic work budget per puzzle, counted in search nodes.
-const MAX_NODES_PER_PUZZLE = 2500;
 
 interface Puzzle {
   width: number;
@@ -553,8 +559,17 @@ interface SolveResult {
  * Iterative DFS with exact propagation, belief propagation and agreement
  * decimation at every node. Complete over the branch cells: each node
  * branches on the most certain remaining cell (favored value first).
+ * `bpMode` selects how messages are computed: 'dynamic' re-runs belief
+ * propagation at every node (warm-started from the parent, so the messages
+ * track the current partial assignment), 'static' runs it once at the root
+ * and reuses those messages (much cheaper per node). Both modes are
+ * deterministic; the caller picks which to try.
  */
-function solvePuzzle(p: Puzzle, maxNodes: number): SolveResult {
+function solvePuzzle(
+  p: Puzzle,
+  maxNodes: number,
+  bpMode: 'dynamic' | 'static',
+): SolveResult {
   const w = p.width;
   const h = p.height;
   const maxK = Math.max(
@@ -602,11 +617,14 @@ function solvePuzzle(p: Puzzle, maxNodes: number): SolveResult {
       return { grid, solved: true, nodes, budgetExhausted: false };
     }
     if (fallback === null) fallback = grid.slice();
-    // Belief propagation runs once, at the root: the messages are a global
-    // guide for the whole search, and re-running them per node both costs
-    // time and lets them drift into overconfident states. Deeper nodes
-    // inherit the root messages through their frames.
-    if (frame.depth === 0) {
+    // Belief propagation. Dynamic mode re-runs it at every node so the
+    // messages track the current partial assignment; static mode runs it
+    // once at the root and reuses those messages (much cheaper per node,
+    // and a different search order, so it can crack puzzles dynamic mode
+    // cannot).
+    if (bpMode === 'dynamic') {
+      runBP(grid, p, BP_SWEEPS, frame.rowMsg, frame.colMsg, cscratch);
+    } else if (frame.depth === 0) {
       runBP(grid, p, BP_ROOT_SWEEPS, frame.rowMsg, frame.colMsg, cscratch);
     }
     // Agreement decimation (below the root only): fix the most certain
@@ -690,13 +708,28 @@ function solvePuzzle(p: Puzzle, maxNodes: number): SolveResult {
   };
 }
 
+/**
+ * Solve one puzzle. Try dynamic belief propagation first (best on fresh
+ * draws); if it exhausts its node budget, retry with static root-only
+ * messages (a different, much cheaper search order that cracks some
+ * puzzles dynamic mode cannot). The two modes are complementary, and the
+ * retry only runs for puzzles the first mode could not finish.
+ */
+function solveOne(p: Puzzle): SolveResult {
+  const first = solvePuzzle(p, DYNAMIC_NODE_CAP, 'dynamic');
+  if (first.solved) return first;
+  const second = solvePuzzle(p, STATIC_NODE_CAP, 'static');
+  if (second.solved) return second;
+  return first.budgetExhausted ? second : first;
+}
+
 function main(): void {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const ids = readdirSync(inputDir).sort();
   for (const id of ids) {
     const puzzle = parsePuzzle(readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8'));
-    const result = solvePuzzle(puzzle, MAX_NODES_PER_PUZZLE);
+    const result = solveOne(puzzle);
     const verified = result.solved && gridSatisfies(result.grid, puzzle);
     const lines: string[] = [];
     for (let y = 0; y < puzzle.height; y++) {
